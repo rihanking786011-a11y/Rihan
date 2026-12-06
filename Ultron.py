@@ -1,43 +1,30 @@
-#!/usr/bin/env python3
 """
-Rihan ka Personal AI Assistant (test version)
+Rihan ka Personal AI Assistant (Streamlit version)
 
-Kaise kaam karta hai:
-- Aap message paste karte ho (Instagram / WhatsApp / Email / Normal sawal)
-- Assistant jawab ka draft banata hai
-- Spam/scam ya gusse wale message ko FLAG karta hai
-- Payment/legal/commitment wale jawab bhejne se pehle aapse approval maangta hai
-
-Zaroori: koi extra library install nahi karni. Sirf Python 3 aur API key chahiye.
-
-Chalane ka tareeka (Android tablet, Termux):
-    pkg install python
-    export ANTHROPIC_API_KEY="yahan-apni-key-daalo"
-    python rihan_assistant.py
+Chalane ka tareeka:
+    pip install streamlit
+    export ANTHROPIC_API_KEY="apni-key"      # ya app ke sidebar mein daalo
+    streamlit run rihan_assistant_streamlit.py
 """
 
 import json
 import os
-import sys
 import urllib.error
 import urllib.request
 
+import streamlit as st
+
 API_URL = "https://api.anthropic.com/v1/messages"
 MODEL = "claude-sonnet-5-5"
-API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+
+st.set_page_config(page_title="Rihan ka Assistant", page_icon="🪚", layout="centered")
+
 
 # ---------------------------------------------------------------
-# Business info: yahan apni details bharo. Jo khali hai, assistant
-# usko "check karke batata hoon" bolega (guess nahi karega).
+# System prompt
 # ---------------------------------------------------------------
-BUSINESS_INFO = {
-    "services": "Carpentry training, carpenter ka kaam, dairy farm se jude kaam",  # apni list yahan likho
-    "prices": "",       # jaise: "Training fees: 5000/month" (khali = assistant price nahi batayega)
-    "timing": "",       # jaise: "10am-7pm"
-    "contact": "7417484053",
-}
-
-SYSTEM_PROMPT = f"""
+def build_system_prompt(info):
+    return f"""
 Tum Rihan ke personal AI assistant ho. Tumhara kaam hai unke Instagram DMs,
 WhatsApp messages aur Email ke jawab ka draft banana, aur unke normal sawalon ke jawab dena.
 
@@ -63,10 +50,10 @@ WhatsApp messages aur Email ke jawab ka draft banana, aur unke normal sawalon ke
 6. Payment, legal ya kisi ko commitment dene wali baat ka jawab bhejne se pehle Rihan se approval lo (needs_approval = true).
 
 ## Business info
-- Services: {BUSINESS_INFO["services"] or "abhi set nahi hai"}
-- Prices: {BUSINESS_INFO["prices"] or "abhi set nahi hai, price mat batao"}
-- Timing: {BUSINESS_INFO["timing"] or "abhi set nahi hai"}
-- Contact: {BUSINESS_INFO["contact"]}
+- Services: {info["services"] or "abhi set nahi hai"}
+- Prices: {info["prices"] or "abhi set nahi hai, price mat batao"}
+- Timing: {info["timing"] or "abhi set nahi hai"}
+- Contact: {info["contact"]}
 
 ## Output format (bahut zaroori)
 Sirf ek JSON object do, aur kuch nahi (koi ```json fence nahi). Keys:
@@ -81,13 +68,15 @@ Email ke reply mein "Subject:" line, greeting aur "Regards, Rihan" shaamil karo.
 """
 
 
-def call_claude(history):
-    """Claude API ko call karta hai (sirf standard library se)."""
+# ---------------------------------------------------------------
+# API helpers
+# ---------------------------------------------------------------
+def call_claude(api_key, system_prompt, history):
     body = json.dumps(
         {
             "model": MODEL,
             "max_tokens": 1000,
-            "system": SYSTEM_PROMPT,
+            "system": system_prompt,
             "messages": history,
         }
     ).encode("utf-8")
@@ -97,7 +86,7 @@ def call_claude(history):
         data=body,
         headers={
             "content-type": "application/json",
-            "x-api-key": API_KEY,
+            "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
         },
         method="POST",
@@ -115,12 +104,10 @@ def call_claude(history):
 
 
 def parse_result(text):
-    """Model ke jawab se JSON nikalta hai (fence ho to hata deta hai)."""
     cleaned = text.strip().replace("```json", "").replace("```", "").strip()
     try:
         return json.loads(cleaned)
     except json.JSONDecodeError:
-        # Agar JSON nahi mila to poora text hi reply maan lo
         return {
             "platform": "general",
             "reply": text.strip(),
@@ -130,87 +117,153 @@ def parse_result(text):
         }
 
 
-def ask_platform():
-    print("\nPlatform chuno:")
-    print("  1) Instagram   2) WhatsApp   3) Email   4) Normal sawal   (Enter = auto-detect)")
-    choice = input("Choice: ").strip()
-    return {"1": "Instagram", "2": "WhatsApp", "3": "Email", "4": "Normal sawal"}.get(choice, "")
+# ---------------------------------------------------------------
+# Session state
+# ---------------------------------------------------------------
+ss = st.session_state
+ss.setdefault("history", [])      # model ko bheji jaane wali conversation
+ss.setdefault("result", None)     # latest result dict
+ss.setdefault("status", "")       # "", "ready", "pending", "approved", "rejected"
+ss.setdefault("edit_draft", "")   # editable draft text
+ss.setdefault("log", [])          # purane jawabon ka record
 
 
-def main():
-    if not API_KEY:
-        print("ANTHROPIC_API_KEY set nahi hai.")
-        print('Pehle chalao:  export ANTHROPIC_API_KEY="apni-key"')
-        sys.exit(1)
+def approve():
+    ss.status = "approved"
+    ss.log.append({"msg": ss.get("last_msg", ""), "reply": ss.edit_draft, "status": "approved"})
 
-    print("=== Rihan ka Personal Assistant ===")
-    print("Message paste karo. Band karne ke liye 'exit' likho.\n")
 
-    history = []
+def reject():
+    ss.status = "rejected"
+    ss.log.append({"msg": ss.get("last_msg", ""), "reply": ss.edit_draft, "status": "rejected"})
 
-    while True:
-        platform = ask_platform()
-        sender = input("Kisne bheja (naam, optional): ").strip()
-        message = input("Message: ").strip()
-        if message.lower() in ("exit", "quit", "q"):
-            print("Khuda hafiz!")
-            break
-        if not message:
-            continue
 
-        user_text = f"Platform: {platform or 'pata nahi, tum pehchano'}\n"
-        if sender:
-            user_text += f"Bhejne wala: {sender}\n"
-        user_text += f"Message: {message}"
+# ---------------------------------------------------------------
+# Sidebar
+# ---------------------------------------------------------------
+with st.sidebar:
+    st.header("Settings")
+    api_key = st.text_input(
+        "Anthropic API key",
+        value=os.environ.get("ANTHROPIC_API_KEY", ""),
+        type="password",
+        help="Key kisi ke saath share mat karo.",
+    )
 
-        # Har message independent hai, isliye history chhoti rakhte hain
-        history.append({"role": "user", "content": user_text})
-        history = history[-10:]
+    st.subheader("Business info")
+    services = st.text_area(
+        "Services",
+        value="Carpentry training, carpenter ka kaam, dairy farm se jude kaam",
+    )
+    prices = st.text_area("Prices (khali = price nahi batayega)", value="")
+    timing = st.text_input("Timing (jaise 10am-7pm)", value="")
+    contact = st.text_input("Contact", value="7417484053")
 
-        try:
-            raw = call_claude(history)
-        except RuntimeError as e:
-            print(f"\n[Error] {e}\n")
-            history.pop()
-            continue
+    if st.button("Naya session shuru karo"):
+        ss.history = []
+        ss.result = None
+        ss.status = ""
+        ss.edit_draft = ""
+        st.rerun()
 
-        result = parse_result(raw)
-        history.append({"role": "assistant", "content": raw})
+business_info = {"services": services, "prices": prices, "timing": timing, "contact": contact}
 
-        flag = result.get("flag", "none")
-        note = result.get("note_for_rihan", "")
-        reply = result.get("reply", "")
+# ---------------------------------------------------------------
+# Main UI
+# ---------------------------------------------------------------
+st.title("🪚 Rihan ka Personal Assistant")
+st.caption("Message paste karo, assistant jawab ka draft banayega. Bhejna aapke haath mein hai.")
 
-        print(f"\nPlatform pehchana: {result.get('platform')}")
+platform = st.selectbox(
+    "Platform", ["Auto-detect", "Instagram", "WhatsApp", "Email", "Normal sawal"]
+)
+sender = st.text_input("Kisne bheja (naam, optional)")
+message = st.text_area("Message", height=140, placeholder="Yahan message paste karo...")
 
-        if flag != "none":
-            print(f"\n[FLAG: {flag.upper()}] Rihan, dhyaan do!")
-            if note:
-                print(f"Note: {note}")
+if st.button("Jawab banao", type="primary"):
+    if not api_key:
+        st.error("API key daalo (sidebar mein).")
+    elif not message.strip():
+        st.warning("Pehle message likho.")
+    else:
+        user_text = f"Platform: {'pata nahi, tum pehchano' if platform == 'Auto-detect' else platform}\n"
+        if sender.strip():
+            user_text += f"Bhejne wala: {sender.strip()}\n"
+        user_text += f"Message: {message.strip()}"
 
-        if flag == "spam" or not reply:
-            print("\nIs message ka jawab nahi diya gaya (spam/suspicious).\n")
-            continue
+        ss.history.append({"role": "user", "content": user_text})
+        ss.history = ss.history[-10:]
 
-        print("\n--- Jawab ka draft ---")
-        print(reply)
-        print("----------------------")
+        with st.spinner("Soch raha hoon..."):
+            try:
+                raw = call_claude(api_key, build_system_prompt(business_info), ss.history)
+            except RuntimeError as e:
+                ss.history.pop()
+                st.error(str(e))
+                raw = None
 
-        if result.get("needs_approval"):
-            print("\nYe important cheez hai (payment/legal/commitment).")
-            ans = input("Bhejun? (y = haan, n = nahi, e = edit): ").strip().lower()
-            if ans == "y":
-                print("Approved. (Yahan se aap ise copy karke bhej sakte ho.)\n")
-            elif ans == "e":
-                edited = input("Naya jawab likho: ").strip()
-                print(f"\nFinal jawab:\n{edited}\n")
+        if raw is not None:
+            ss.history.append({"role": "assistant", "content": raw})
+            result = parse_result(raw)
+            ss.result = result
+            ss.last_msg = message.strip()
+            ss.edit_draft = result.get("reply", "")
+            if result.get("flag") == "spam" or not result.get("reply"):
+                ss.status = "blocked"
+            elif result.get("needs_approval"):
+                ss.status = "pending"
             else:
-                print("Jawab roka gaya.\n")
-        else:
-            if note and flag == "none":
-                print(f"\nNote: {note}")
-            print("\nJawab taiyar hai, copy karke bhej do.\n")
+                ss.status = "ready"
 
+# ---------------------------------------------------------------
+# Result
+# ---------------------------------------------------------------
+result = ss.result
+if result:
+    st.divider()
+    flag = result.get("flag", "none")
+    note = result.get("note_for_rihan", "")
 
-if __name__ == "__main__":
-    main()
+    st.write(f"**Platform pehchana:** {result.get('platform')}")
+
+    if flag != "none":
+        msg = f"FLAG: {flag.upper()}. Rihan, dhyaan do!"
+        if note:
+            msg += f"\n\n{note}"
+        st.warning(msg)
+    elif note:
+        st.info(note)
+
+    if ss.status == "blocked":
+        st.error("Is message ka jawab nahi diya gaya (spam/suspicious).")
+
+    elif ss.status == "pending":
+        st.subheader("Jawab ka draft")
+        st.caption("Ye important cheez hai (payment/legal/commitment). Approval ke bina mat bhejo.")
+        st.text_area("Draft (edit kar sakte ho)", key="edit_draft", height=200)
+        c1, c2 = st.columns(2)
+        c1.button("✅ Approve", on_click=approve, use_container_width=True)
+        c2.button("❌ Reject", on_click=reject, use_container_width=True)
+
+    elif ss.status == "approved":
+        st.success("Approved. Neeche se copy karke bhej do.")
+        st.code(ss.edit_draft, language=None)
+
+    elif ss.status == "rejected":
+        st.error("Jawab roka gaya.")
+
+    elif ss.status == "ready":
+        st.subheader("Jawab ka draft")
+        st.code(ss.edit_draft, language=None)
+        st.caption("Code box ke corner mein copy button hai.")
+
+# ---------------------------------------------------------------
+# Purane jawab
+# ---------------------------------------------------------------
+if ss.log:
+    with st.expander(f"Purane approved/rejected jawab ({len(ss.log)})"):
+        for item in reversed(ss.log):
+            st.markdown(f"**Message:** {item['msg']}")
+            st.markdown(f"**Jawab ({item['status']}):**")
+            st.code(item["reply"], language=None)
+            st.divider()
